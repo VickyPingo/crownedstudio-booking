@@ -20,6 +20,23 @@ export interface PromoRule {
 }
 
 export const PROMO_RULES: Record<string, PromoRule> = {
+  'christmas-special': {
+    blockPublicHolidays: true,
+  },
+  'christmas-voucher': {
+    voucherExpiresAt: '2027-01-31T23:59:59+02:00',
+    lastBookingDate: '2027-01-31',
+    blockPublicHolidays: true,
+    voucherTerms: [
+      'R299 per person.',
+      '60 Minutes Full Body Massage, Facial Cleanse, Facial Massage, Calve Scrub, Foot Scrub, Muffin & Drink.',
+      'Limited vouchers available.',
+      'Voucher valid for December 2026 and January 2027.',
+      'NOT valid on Public Holidays.',
+      'Voucher rules stay the same: rescheduling must be done more than 24 hours ahead of time.',
+      'No show counts as use of the voucher.',
+    ],
+  },
   'black-friday-special': {
     voucherExpiresAt: '2027-01-31T23:59:59+02:00',
     lastBookingDate: '2027-01-31',
