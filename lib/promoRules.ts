@@ -17,11 +17,14 @@ export interface PromoRule {
   noRepeatCustomerDiscount?: boolean
   /** Extra terms shown on the gift voucher purchase page. */
   voucherTerms?: string[]
+  /** This service cannot be bought as a gift voucher — booking only. */
+  voucherDisabled?: boolean
 }
 
 export const PROMO_RULES: Record<string, PromoRule> = {
   'christmas-special': {
     blockPublicHolidays: true,
+    voucherDisabled: true,
   },
   'christmas-voucher': {
     voucherExpiresAt: '2027-01-31T23:59:59+02:00',
@@ -76,6 +79,11 @@ export function getVoucherExpiry(slug?: string | null, from: Date = new Date()):
     if (capDate < sixMonths) return capDate
   }
   return sixMonths
+}
+
+/** True when this service may not be sold as a gift voucher. */
+export function isVoucherDisabled(slug?: string | null): boolean {
+  return !!getPromoRule(slug)?.voucherDisabled
 }
 
 export function isAfterLastBookingDate(slug: string | null | undefined, date: string): boolean {
