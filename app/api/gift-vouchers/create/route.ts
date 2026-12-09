@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase/server'
 import { getPayfastConfig, generatePayfastPaymentUrl, splitName } from '@/lib/payfast'
 import crypto from 'crypto'
-import { getVoucherExpiry } from '@/lib/promoRules'
+import { getVoucherExpiry, isVoucherDisabled } from '@/lib/promoRules'
 
 const MAX_VOUCHERS_PER_ORDER = 10
 
@@ -37,6 +37,14 @@ export async function POST(request: NextRequest) {
 
     if (!serviceSlug || !serviceName || !peopleCount || !amountPaid || !purchaserName || !purchaserEmail) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 })
+    }
+
+    // Booking-only services may never be sold as gift vouchers (see lib/promoRules.ts)
+    if (isVoucherDisabled(serviceSlug)) {
+      return NextResponse.json(
+        { error: 'This special is not available as a gift voucher. Please book it as an appointment instead.' },
+        { status: 400 }
+      )
     }
 
     // Verify the price server-side — never trust the amount sent by the browser
