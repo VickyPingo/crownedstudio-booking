@@ -22,6 +22,14 @@ export interface PromoRule {
 }
 
 export const PROMO_RULES: Record<string, PromoRule> = {
+  // SC1 — weekdays only (day-of-week in service_time_windows), no public holidays.
+  'relaxation-renewal': {
+    blockPublicHolidays: true,
+  },
+  // SC2 — weekdays only (day-of-week in service_time_windows), no public holidays.
+  'complete-body-care': {
+    blockPublicHolidays: true,
+  },
   'christmas-special': {
     blockPublicHolidays: true,
     voucherDisabled: true,
