@@ -72,6 +72,15 @@ export function getMinimumBookingDate(): string {
   return minBookingTime.toLocaleDateString('sv-SE', { timeZone: 'Africa/Johannesburg' })
 }
 
+/**
+ * Returns today's calendar date in SAST, formatted YYYY-MM-DD.
+ * Used as the `min` for admin date pickers: admins may move bookings
+ * within the MIN_ADVANCE_HOURS window (including today), but not into the past.
+ */
+export function getTodayDate(): string {
+  return new Date().toLocaleDateString('sv-SE', { timeZone: 'Africa/Johannesburg' })
+}
+
 function timeToMinutes(time: string): number {
   const [hours, minutes] = time.split(':').map(Number)
   return hours * 60 + minutes
