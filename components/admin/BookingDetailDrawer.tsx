@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase/client'
 import type { BookingStatus, Room } from '@/types/admin'
-import { getMinimumBookingDate, isSameDayBooking } from '@/lib/timeSlots'
+import { getTodayDate } from '@/lib/timeSlots'
 import { getPaymentState, PAYMENT_STATE_LABELS, PAYMENT_STATE_STYLES } from '@/lib/paymentState'
 import { writeAuditLog } from '@/lib/auditLog'
 
@@ -452,11 +452,6 @@ onUpdate?.()
   const handleReschedule = async () => {
     if (!booking || !rescheduleDate || !rescheduleTime) return
 
-    if (isSameDayBooking(rescheduleDate)) {
-      alert('Same-day bookings are not allowed. Please choose a date from tomorrow onward.')
-      return
-    }
-
     const timeInMinutes = parseInt(rescheduleTime.split(':')[0]) * 60 + parseInt(rescheduleTime.split(':')[1])
     const latestStartMinutes = 17 * 60 + 30
 
@@ -468,7 +463,7 @@ onUpdate?.()
     const oldStartTime = booking.start_time
     const oldEndTime = booking.end_time
 
-    const newStartTime = `${rescheduleDate}T${rescheduleTime}:00`
+    const newStartTime = `${rescheduleDate}T${rescheduleTime}:00+02:00`
     const startDate = new Date(newStartTime)
 
     const baseDuration = booking.is_custom_booking
@@ -1239,12 +1234,12 @@ const handleAddManualPayment = async () => {
                   <div className="bg-gray-50 rounded-lg p-4 space-y-3">
                     <div className="grid grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-xs text-gray-600 mb-1">New Date (tomorrow or later)</label>
+                        <label className="block text-xs text-gray-600 mb-1">New Date</label>
                         <input
                           type="date"
                           value={rescheduleDate}
                           onChange={(e) => setRescheduleDate(e.target.value)}
-                          min={getMinimumBookingDate()}
+                          min={getTodayDate()}
                           className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900"
                         />
                       </div>
