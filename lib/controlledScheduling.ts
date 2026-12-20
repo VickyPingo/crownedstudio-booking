@@ -567,7 +567,11 @@ export function findAvailableSlotsAnchoredToRoom(
 // FIXED START TIMES + STRICT ROOM FILL (public booking flow)
 //
 // Rules (agreed with the client, Nov 2026):
-// 1. Only the fixed start times (booking_start_times table) are offered.
+// 1. The fixed start times (booking_start_times table) are the anchors for an
+//    empty day. Once a room is part-booked it ALSO offers follow-on times:
+//    the end of each booking plus the 10-minute clean-up buffer, rounded up to
+//    the next 5 minutes. This packs the day from 08:30 with as few open gaps as
+//    possible; free-form 10-minute slots are still not offered.
 // 2. Rooms are tried "best fit" first: the smallest room that holds the whole
 //    party, then by priority. With today's rooms that gives:
 //      1 person  → Room 7 → Room 1 → Room 2 → Room 5 → Room 6 → Room 3 → Room 4
@@ -635,6 +639,68 @@ export function findBestRoomCombination<T extends { capacity: number; priority: 
   return best ? [...best].sort((a, b) => a.priority - b.priority) : null
 }
 
+/**
+ * Start times rounded onto a tidy grid so follow-on times read sensibly
+ * (e.g. 10:40, not 10:37). Rounding is upward, so it never overlaps.
+ */
+const ANCHOR_GRID_MINUTES = 5
+
+function roundUpToGrid(ms: number): number {
+  const grid = ANCHOR_GRID_MINUTES * 60 * 1000
+  return Math.ceil(ms / grid) * grid
+}
+
+/**
+ * "Follow-on" start times for a set of rooms: the moment each existing booking
+ * (or time block) in those rooms ends, plus the clean-up buffer, capped at the
+ * day's last fixed start time.
+ *
+ * This is what keeps the day packed. Without it only the fixed start times are
+ * ever offered, so a treatment that does not finish neatly before the next
+ * fixed time leaves the rest of that part of the day unbookable.
+ */
+export function findFollowOnAnchorMs(
+  bookings: RoomBooking[],
+  roomIds: string[],
+  openMs: number,
+  latestStartMs: number
+): number[] {
+  const ids = new Set(roomIds)
+  const anchors: number[] = []
+
+  for (const booking of bookings) {
+    if (!ids.has(booking.room_id)) continue
+    const endMs = new Date(booking.end_time).getTime()
+    if (!Number.isFinite(endMs)) continue
+
+    const anchorMs = roundUpToGrid(endMs + BOOKING_BUFFER_MINUTES * 60 * 1000)
+    if (Number.isFinite(openMs) && anchorMs < openMs) continue
+    // Never past the last fixed start time of the day. A room whose chain runs
+    // beyond it counts as full, so strict fill hands over to the next room
+    // instead of offering a very late start in an almost-full room.
+    if (Number.isFinite(latestStartMs) && anchorMs > latestStartMs) continue
+
+    anchors.push(anchorMs)
+  }
+
+  return anchors
+}
+
+/** Merge fixed candidates with follow-on anchors, de-duplicated and sorted. */
+function withFollowOnAnchors(
+  candidates: { label: string; ms: number }[],
+  anchorMs: number[]
+): { label: string; ms: number }[] {
+  const byMs = new Map<number, { label: string; ms: number }>()
+  for (const c of candidates) byMs.set(c.ms, c)
+  for (const ms of anchorMs) {
+    if (byMs.has(ms)) continue
+    const label = msToTimeString(ms)
+    if (HHMM_RE.test(label)) byMs.set(ms, { label, ms })
+  }
+  return Array.from(byMs.values()).sort((a, b) => a.ms - b.ms)
+}
+
 export function findFixedTimeSlotsStrictFill(
   date: string,
   rooms: Room[],
@@ -668,12 +734,22 @@ export function findFixedTimeSlotsStrictFill(
     .filter((c) => !Number.isFinite(closeMs) || c.ms < closeMs)
     .sort((a, b) => a.ms - b.ms)
 
+  // Follow-on times are allowed up to the last fixed start time of the day.
+  const latestFixedStartMs = candidates.length > 0 ? candidates[candidates.length - 1].ms : NaN
+
   const freeAt = (roomId: string, startMs: number) =>
     isRoomFreeAtTime(roomId, mergedBookings, startMs, startMs + occupancyMs)
 
-  // 1) Strict single-room fill
+  // 1) Strict single-room fill.
+  // Each room is offered its fixed times PLUS its own follow-on times, so a
+  // room that is part-booked still shows the next opening rather than jumping
+  // to the next fixed time.
   for (const room of orderRoomsForParty(activeRooms, peopleCount)) {
-    const free = candidates.filter((c) => freeAt(room.id, c.ms)).map((c) => c.label)
+    const roomCandidates = withFollowOnAnchors(
+      candidates,
+      findFollowOnAnchorMs(mergedBookings, [room.id], openMs, latestFixedStartMs)
+    )
+    const free = roomCandidates.filter((c) => freeAt(room.id, c.ms)).map((c) => c.label)
     if (free.length > 0) {
       console.log(
         `[FixedSlots] date=${date} people=${peopleCount} open room=${room.room_name} slots=${free.join(',')}`
@@ -683,7 +759,12 @@ export function findFixedTimeSlotsStrictFill(
   }
 
   // 2) No single room can take the party — allow splitting across rooms
-  const splitSlots = candidates
+  const splitCandidates = withFollowOnAnchors(
+    candidates,
+    findFollowOnAnchorMs(mergedBookings, activeRooms.map((r) => r.id), openMs, latestFixedStartMs)
+  )
+
+  const splitSlots = splitCandidates
     .filter((c) => {
       const freeRooms = activeRooms.filter((r) => freeAt(r.id, c.ms))
       return findBestRoomCombination(freeRooms, peopleCount) !== null
