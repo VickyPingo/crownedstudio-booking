@@ -6,7 +6,7 @@ import { fetchBookingForEmail, buildBookingEmailData } from '@/lib/email/helpers
 import { sendNewBookingToSpa, sendBookingConfirmationToClient, sendBookingRequestToClient, scheduleReminder } from '@/lib/email/service'
 import { allocateRoom, assignRoomsToBooking, getBlockingTimeBlock } from '@/lib/roomAllocation'
 import { isSameDayBooking } from '@/lib/timeSlots'
-import { getFixedStartTimes, FIXED_TIME_EXEMPT_SLUGS } from '@/lib/fixedStartTimes'
+import { getAllowedStartTimes, FIXED_TIME_EXEMPT_SLUGS } from '@/lib/fixedStartTimes'
 import { getPromoRule, getDepositPercent, isAfterLastBookingDate } from '@/lib/promoRules'
 
 const PAYMENT_EXPIRY_MINUTES = 20
@@ -206,10 +206,13 @@ export async function POST(request: NextRequest) {
 
     // Only the fixed online start times may be booked (where configured)
     if (!FIXED_TIME_EXEMPT_SLUGS.has(payload.serviceSlug)) {
-      const fixedStartTimes = await getFixedStartTimes(serviceArea, supabase)
+      const allowedStartTimes = await getAllowedStartTimes(payload.selectedDate, serviceArea, supabase)
       const requestedTime = String(payload.selectedTime || '').slice(0, 5)
-      if (fixedStartTimes.length > 0 && !fixedStartTimes.includes(requestedTime)) {
-        console.warn(`[BookingCreate] Rejected non-fixed start time ${requestedTime} for area "${serviceArea}"`)
+      if (allowedStartTimes.length > 0 && !allowedStartTimes.includes(requestedTime)) {
+        console.warn(
+          `[BookingCreate] Rejected start time ${requestedTime} for area "${serviceArea}" —` +
+          ` allowed: ${allowedStartTimes.join(',')}`
+        )
         return NextResponse.json(
           { error: 'This time is no longer available. Please go back and choose one of the available times.' },
           { status: 409 }
