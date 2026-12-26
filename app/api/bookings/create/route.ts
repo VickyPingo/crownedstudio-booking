@@ -4,7 +4,12 @@ import { supabaseAdmin } from '@/lib/supabase/server'
 import { CreateBookingPayload } from '@/types/booking'
 import { fetchBookingForEmail, buildBookingEmailData } from '@/lib/email/helpers'
 import { sendNewBookingToSpa, sendBookingConfirmationToClient, sendBookingRequestToClient, scheduleReminder } from '@/lib/email/service'
-import { allocateRoom, assignRoomsToBooking, getBlockingTimeBlock } from '@/lib/roomAllocation'
+import {
+  allocateRoom,
+  assignRoomsToBooking,
+  getBlockingTimeBlock,
+  type MultiRoomAllocationResult,
+} from '@/lib/roomAllocation'
 import { isSameDayBooking } from '@/lib/timeSlots'
 import { getAllowedStartTimes, FIXED_TIME_EXEMPT_SLUGS } from '@/lib/fixedStartTimes'
 import { getPromoRule, getDepositPercent, isAfterLastBookingDate } from '@/lib/promoRules'
@@ -302,7 +307,7 @@ export async function POST(request: NextRequest) {
     const depositDue = Math.max(0, Math.round(totalPrice * getDepositPercent(payload.serviceSlug)))
     const isZeroPayment = totalPrice === 0 || depositDue === 0
 
-    let roomAllocation: { room_ids: string[]; room_names: string[]; error?: string }
+    let roomAllocation: MultiRoomAllocationResult
     try {
       roomAllocation = await allocateRoom(
         serviceArea,
@@ -314,7 +319,7 @@ export async function POST(request: NextRequest) {
       )
     } catch (err) {
       console.error('Room allocation error:', err)
-      roomAllocation = { room_ids: [], room_names: [], error: 'Room allocation failed' }
+      roomAllocation = { room_ids: [], room_names: [], assignments: [], error: 'Room allocation failed' }
     }
 
     if (roomAllocation.error || roomAllocation.room_ids.length === 0) {
@@ -388,7 +393,14 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    await assignRoomsToBooking(booking.id, roomAllocation.room_ids)
+    // Pass the per-room split explicitly. Without it, booking_rooms.capacity_used
+    // falls back to its column default of 1 for every room, which makes a split
+    // booking look like a 1-person booking in each room it occupies.
+    await assignRoomsToBooking(
+      booking.id,
+      roomAllocation.room_ids,
+      roomAllocation.assignments.length > 0 ? roomAllocation.assignments : undefined
+    )
 
     // ── REDEEM GIFT VOUCHER ───────────────────────────────────────────────────
     if (giftVoucherId) {
