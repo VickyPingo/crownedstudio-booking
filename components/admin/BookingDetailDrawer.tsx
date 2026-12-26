@@ -2,8 +2,9 @@
 
 import { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase/client'
-import type { BookingStatus, Room } from '@/types/admin'
+import type { BookingStatus } from '@/types/admin'
 import { getTodayDate } from '@/lib/timeSlots'
+import { balanceAcrossRooms, resolveRoomShares, validateSplit, type RoomShare } from '@/lib/roomSplit'
 import { getPaymentState, PAYMENT_STATE_LABELS, PAYMENT_STATE_STYLES } from '@/lib/paymentState'
 import { writeAuditLog } from '@/lib/auditLog'
 
@@ -73,6 +74,7 @@ interface BookingData {
     room_area: string
     capacity: number
     priority: number
+    people: number
   }>
   booking_upsells: Array<{
     upsell_id: string
@@ -122,6 +124,26 @@ const STATUS_OPTIONS: { value: BookingStatus; label: string; color: string }[] =
   { value: 'no_show', label: 'No-show', color: 'bg-gray-100 text-gray-800' },
 ]
 
+/** A room as returned by /api/admin/bookings/room-options — the room plus
+ *  whether it is free for this booking's time window. */
+interface RoomOption {
+  id: string
+  roomName: string
+  roomArea: string
+  capacity: number
+  priority: number
+  available: boolean
+  conflict: {
+    kind: 'booking' | 'time_block'
+    label: string
+    startTime?: string
+    endTime?: string
+  } | null
+  currentlyAssigned: boolean
+  currentPeople: number
+  matchesServiceArea: boolean
+}
+
 const NON_EDITABLE_STATUSES: BookingStatus[] = ['expired', 'cancelled_expired']
 
 export function BookingDetailDrawer({ bookingId, onClose, onUpdate }: BookingDetailDrawerProps) {
@@ -137,16 +159,25 @@ export function BookingDetailDrawer({ bookingId, onClose, onUpdate }: BookingDet
   const [markingBalancePaid, setMarkingBalancePaid] = useState(false)
 const [manualAmount, setManualAmount] = useState('')
 const [addingPayment, setAddingPayment] = useState(false)
-const [rooms, setRooms] = useState<Room[]>([])
   const [showRoomSelect, setShowRoomSelect] = useState(false)
   const [updatingRoom, setUpdatingRoom] = useState(false)
+  const [roomOptions, setRoomOptions] = useState<RoomOption[]>([])
+  const [loadingRoomOptions, setLoadingRoomOptions] = useState(false)
+  const [roomSelection, setRoomSelection] = useState<RoomShare[]>([])
+  const [roomError, setRoomError] = useState<string | null>(null)
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([])
   const [loadingAudit, setLoadingAudit] = useState(false)
 
   useEffect(() => {
     if (bookingId) {
+      // Reset the room picker so a previously opened booking's rooms and
+      // availability can never carry over into this one.
+      setShowRoomSelect(false)
+      setRoomSelection([])
+      setRoomOptions([])
+      setRoomError(null)
+
       void fetchBooking()
-      void fetchRooms()
       void fetchAuditLog()
     }
   }, [bookingId])
@@ -207,7 +238,7 @@ const [rooms, setRooms] = useState<Room[]>([])
                 .eq('id', bookingData.room_id)
                 .maybeSingle()
             : { data: null, error: null },
-          supabase.from('booking_rooms').select('room_id').eq('booking_id', bookingId),
+          supabase.from('booking_rooms').select('room_id, capacity_used').eq('booking_id', bookingId),
           supabase
             .from('booking_upsells')
             .select('upsell_id, quantity, price_total, person_number, duration_added_minutes')
@@ -242,6 +273,7 @@ const [rooms, setRooms] = useState<Room[]>([])
         room_area: string
         capacity: number
         priority: number
+        people: number
       }> = []
 
       if (bookingRoomsRes.data && bookingRoomsRes.data.length > 0) {
@@ -252,7 +284,10 @@ const [rooms, setRooms] = useState<Room[]>([])
           .in('id', roomIds)
           .order('priority', { ascending: true })
 
-        assignedRooms =
+        const shares = resolveRoomShares(bookingRoomsRes.data, bookingData.people_count)
+        const peopleByRoom = new Map(shares.map((sh) => [sh.roomId, sh.people]))
+
+        assignedRooms = (
           (roomsData as Array<{
             id: string
             room_name: string
@@ -260,8 +295,9 @@ const [rooms, setRooms] = useState<Room[]>([])
             capacity: number
             priority: number
           }>) || []
+        ).map((room) => ({ ...room, people: peopleByRoom.get(room.id) ?? 0 }))
       } else if (bookingData.room_id && roomRes.data) {
-        assignedRooms = [{ ...roomRes.data, priority: 0 }]
+        assignedRooms = [{ ...roomRes.data, priority: 0, people: bookingData.people_count }]
       }
 if (paymentsRes.error) {
   console.error('Payments fetch failed:', paymentsRes.error)
@@ -287,11 +323,29 @@ if (paymentsRes.error) {
     }
   }
 
-  const fetchRooms = async () => {
-    const { data } = await supabase.from('rooms').select('*').eq('active', true).order('priority', { ascending: true })
+  /** Loads every active room together with whether it is free for this
+   *  booking's window. Called when the picker opens, and again after a save,
+   *  so the availability shown is never stale. */
+  const fetchRoomOptions = async (): Promise<RoomOption[]> => {
+    if (!bookingId) return []
 
-    if (data) {
-      setRooms(data as Room[])
+    setLoadingRoomOptions(true)
+    try {
+      const res = await fetch(`/api/admin/bookings/room-options?bookingId=${bookingId}`)
+      const data = await res.json()
+
+      if (!res.ok) {
+        setRoomError(data.error || 'Could not load room availability')
+        return []
+      }
+
+      setRoomOptions(data.rooms as RoomOption[])
+      return data.rooms as RoomOption[]
+    } catch {
+      setRoomError('Network error — could not load room availability')
+      return []
+    } finally {
+      setLoadingRoomOptions(false)
     }
   }
 
@@ -309,16 +363,154 @@ if (paymentsRes.error) {
   setLoadingAudit(false)
 }
 
-const handleRoomChange = async (roomId: string | null) => {
-  if (!booking) return
+const roomsById = new Map(roomOptions.map((r) => [r.id, r]))
 
-  setUpdatingRoom(true)
+  const selectionRooms = roomSelection
+    .map((share) => roomsById.get(share.roomId))
+    .filter((r): r is RoomOption => Boolean(r))
 
-  if (roomId === null) {
+  const splitState = validateSplit(
+    roomSelection,
+    selectionRooms.map((r) => ({ id: r.id, capacity: r.capacity, roomName: r.roomName })),
+    booking?.people_count ?? 0
+  )
+
+  const openRoomPicker = async () => {
+    setRoomError(null)
+    setShowRoomSelect(true)
+
+    const options = await fetchRoomOptions()
+
+    // Seed from what the booking already occupies so "Change" starts from the
+    // current state rather than a blank slate.
+    const current = options
+      .filter((r) => r.currentlyAssigned)
+      .map((r) => ({ roomId: r.id, people: r.currentPeople }))
+
+    if (current.length > 0 && booking) {
+      const total = current.reduce((sum, c) => sum + c.people, 0)
+      // Capacities must come from the freshly fetched `options`, not from the
+      // roomsById map — that is derived from state which has not re-rendered yet
+      // at this point, so it would still be empty on the first open.
+      const capacityOf = (roomId: string) => options.find((o) => o.id === roomId)?.capacity ?? 1
+
+      // Stored capacity_used is unreliable on older bookings — rebalance when
+      // it doesn't add up rather than opening on an invalid split.
+      setRoomSelection(
+        total === booking.people_count && current.every((c) => c.people > 0)
+          ? current
+          : balanceAcrossRooms(
+              current.map((c) => ({ id: c.roomId, capacity: capacityOf(c.roomId) })),
+              booking.people_count
+            ).filter((sh) => sh.people > 0)
+      )
+    } else {
+      setRoomSelection([])
+    }
+  }
+
+  const closeRoomPicker = () => {
+    setShowRoomSelect(false)
+    setRoomSelection([])
+    setRoomError(null)
+  }
+
+  /** Adding or removing a room rebalances the party across whatever is now
+   *  selected. Per-room tweaks are made with the steppers and are left alone. */
+  const toggleRoom = (roomId: string) => {
+    if (!booking) return
+    setRoomError(null)
+
+    const isSelected = roomSelection.some((s) => s.roomId === roomId)
+    const nextIds = isSelected
+      ? roomSelection.filter((s) => s.roomId !== roomId).map((s) => s.roomId)
+      : [...roomSelection.map((s) => s.roomId), roomId]
+
+    const nextRooms = nextIds
+      .map((id) => roomsById.get(id))
+      .filter((r): r is RoomOption => Boolean(r))
+      .map((r) => ({ id: r.id, capacity: r.capacity }))
+
+    setRoomSelection(balanceAcrossRooms(nextRooms, booking.people_count))
+  }
+
+  const setRoomPeople = (roomId: string, people: number) => {
+    const room = roomsById.get(roomId)
+    if (!room) return
+    const clamped = Math.max(0, Math.min(people, room.capacity))
+    setRoomError(null)
+    setRoomSelection((prev) =>
+      clamped === 0
+        ? prev.filter((s) => s.roomId !== roomId)
+        : prev.map((s) => (s.roomId === roomId ? { ...s, people: clamped } : s))
+    )
+  }
+
+  const handleSaveRooms = async () => {
+    if (!booking || !splitState.valid) return
+
+    setUpdatingRoom(true)
+    setRoomError(null)
+
     const previousRoomNames = (booking.assigned_rooms || []).map((r) => r.room_name)
-    const { error } = await supabase.from('bookings').update({ room_id: null }).eq('id', booking.id)
 
-    if (!error) {
+    try {
+      const res = await fetch('/api/admin/bookings/reassign-room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingId: booking.id, assignments: roomSelection }),
+      })
+
+      const data = await res.json()
+
+      if (!res.ok || !data.success) {
+        setRoomError(data.error || 'Failed to update rooms')
+        // Availability may have moved under us — refresh so the picker shows why.
+        await fetchRoomOptions()
+        return
+      }
+
+      await writeAuditLog(booking.id, 'room_changed', {
+        from: previousRoomNames.join(', ') || 'unassigned',
+        to: (data.roomNames as string[]).join(', '),
+        split: roomSelection
+          .map((s) => `${roomsById.get(s.roomId)?.roomName ?? 'Room'}: ${s.people}`)
+          .join(', '),
+      })
+
+      await fetchBooking()
+      await fetchAuditLog()
+      onUpdate()
+      closeRoomPicker()
+    } catch {
+      setRoomError('Network error — room update failed')
+    } finally {
+      setUpdatingRoom(false)
+    }
+  }
+
+  const handleUnassignRooms = async () => {
+    if (!booking) return
+
+    setUpdatingRoom(true)
+    setRoomError(null)
+
+    const previousRoomNames = (booking.assigned_rooms || []).map((r) => r.room_name)
+
+    try {
+      const res = await fetch('/api/admin/bookings/reassign-room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingId: booking.id, unassign: true }),
+      })
+
+      const data = await res.json()
+
+      if (!res.ok || !data.success) {
+        setRoomError(data.error || 'Failed to unassign rooms')
+        return
+      }
+
       await writeAuditLog(booking.id, 'room_changed', {
         from: previousRoomNames.join(', ') || 'unknown',
         to: 'unassigned',
@@ -327,49 +519,13 @@ const handleRoomChange = async (roomId: string | null) => {
       await fetchBooking()
       await fetchAuditLog()
       onUpdate()
-      setShowRoomSelect(false)
+      closeRoomPicker()
+    } catch {
+      setRoomError('Network error — room update failed')
+    } finally {
+      setUpdatingRoom(false)
     }
-
-    setUpdatingRoom(false)
-    return
   }
-
-  try {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-
-    const previousRoomNames = (booking.assigned_rooms || []).map((r) => r.room_name)
-
-    const res = await fetch('/api/admin/bookings/reassign-room', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        bookingId: booking.id,
-        newRoomId: roomId,
-        adminId: user?.id || null,
-        adminName: user?.user_metadata?.full_name || user?.user_metadata?.name || user?.email || null,
-        previousRoomNames,
-      }),
-    })
-
-    const data = await res.json()
-
-    if (!res.ok || !data.success) {
-      alert(data.error || 'Failed to reassign room')
-    } else {
-      await fetchBooking()
-      await fetchAuditLog()
-      onUpdate()
-      setShowRoomSelect(false)
-    }
-  } catch {
-    alert('Network error — room reassignment failed')
-  }
-
-  setUpdatingRoom(false)
-}
-
 const handleStatusChange = async (newStatus: BookingStatus) => {
   if (!booking) return
 
@@ -803,7 +959,9 @@ const handleAddManualPayment = async () => {
                                   {room.room_area}
                                 </span>
                                 {booking.assigned_rooms && booking.assigned_rooms.length > 1 && (
-                                  <span className="text-xs text-gray-500">(Priority {room.priority})</span>
+                                  <span className="text-xs font-medium text-gray-700">
+                                    {room.people} {room.people === 1 ? 'person' : 'people'}
+                                  </span>
                                 )}
                               </div>
                               <p className="text-sm text-gray-600">Capacity: {room.capacity}</p>
@@ -820,7 +978,7 @@ const handleAddManualPayment = async () => {
                       )}
                     </div>
                     <button
-                      onClick={() => setShowRoomSelect(true)}
+                      onClick={openRoomPicker}
                       className="px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
                     >
                       Change
@@ -828,65 +986,166 @@ const handleAddManualPayment = async () => {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="space-y-2">
-                      {rooms.map((room) => {
-                        const isMatchingArea =
-                          booking.is_custom_booking || room.room_area === (booking.service?.service_area || 'treatment')
-
-                        return (
-                          <button
-                            key={room.id}
-                            onClick={() => handleRoomChange(room.id)}
-                            disabled={updatingRoom}
-                            className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
-                              booking.room_id === room.id
-                                ? 'border-gray-900 bg-gray-900 text-white'
-                                : isMatchingArea
-                                  ? 'border-gray-200 bg-white hover:border-gray-400 text-gray-900'
-                                  : 'border-gray-200 bg-gray-100 text-gray-500'
-                            } disabled:opacity-50`}
-                          >
-                            <div className="flex justify-between items-center">
-                              <div className="flex items-center gap-2">
-                                <span className="font-medium">{room.room_name}</span>
-                                <span
-                                  className={`text-xs px-1.5 py-0.5 rounded ${
-                                    booking.room_id === room.id
-                                      ? 'bg-gray-700 text-gray-300'
-                                      : room.room_area === 'public'
-                                        ? 'bg-teal-100 text-teal-800'
-                                        : 'bg-blue-100 text-blue-800'
-                                  }`}
-                                >
-                                  {room.room_area}
-                                </span>
-                              </div>
-                              <span
-                                className={`text-sm ${booking.room_id === room.id ? 'text-gray-300' : 'text-gray-500'}`}
-                              >
-                                Cap: {room.capacity}
-                              </span>
-                            </div>
-                          </button>
-                        )
-                      })}
-                      <button
-                        onClick={() => handleRoomChange(null)}
-                        disabled={updatingRoom}
-                        className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
-                          !booking.room_id
-                            ? 'border-gray-900 bg-gray-900 text-white'
-                            : 'border-gray-200 bg-white hover:border-gray-400 text-gray-500'
-                        } disabled:opacity-50`}
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-medium text-gray-900">
+                        {booking.people_count} {booking.people_count === 1 ? 'person' : 'people'} to place
+                      </p>
+                      <span
+                        className={`text-xs px-2 py-0.5 rounded-full font-medium ${
+                          splitState.valid
+                            ? 'bg-green-100 text-green-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
                       >
-                        Unassign Room
+                        {splitState.assigned} of {booking.people_count} placed
+                      </span>
+                    </div>
+
+                    <p className="text-xs text-gray-500">
+                      Pick one room, or several to split the group. Adding or removing a room
+                      spreads everyone out again — use the +/- to fine-tune.
+                    </p>
+
+                    {loadingRoomOptions ? (
+                      <p className="text-sm text-gray-500 py-4 text-center">Checking room availability…</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {roomOptions.map((room) => {
+                          const share = roomSelection.find((sel) => sel.roomId === room.id)
+                          const isSelected = Boolean(share)
+                          const isBlocked = !room.available && !isSelected
+
+                          return (
+                            <div
+                              key={room.id}
+                              className={`rounded-lg border transition-colors ${
+                                isSelected
+                                  ? 'border-gray-900 bg-gray-900 text-white'
+                                  : isBlocked
+                                    ? 'border-gray-200 bg-gray-50'
+                                    : room.matchesServiceArea
+                                      ? 'border-gray-200 bg-white hover:border-gray-400'
+                                      : 'border-gray-200 bg-gray-100'
+                              }`}
+                            >
+                              <button
+                                onClick={() => toggleRoom(room.id)}
+                                disabled={updatingRoom || isBlocked}
+                                className="w-full text-left px-3 py-2 disabled:cursor-not-allowed"
+                              >
+                                <div className="flex justify-between items-center gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span
+                                      className={`w-4 h-4 shrink-0 rounded border flex items-center justify-center ${
+                                        isSelected ? 'bg-white border-white' : 'border-gray-400'
+                                      }`}
+                                    >
+                                      {isSelected && (
+                                        <svg className="w-3 h-3 text-gray-900" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
+                                        </svg>
+                                      )}
+                                    </span>
+                                    <span className={`font-medium truncate ${isBlocked ? 'text-gray-400' : isSelected ? 'text-white' : 'text-gray-900'}`}>
+                                      {room.roomName}
+                                    </span>
+                                    <span
+                                      className={`text-xs px-1.5 py-0.5 rounded shrink-0 ${
+                                        isSelected
+                                          ? 'bg-gray-700 text-gray-300'
+                                          : room.roomArea === 'public'
+                                            ? 'bg-teal-100 text-teal-800'
+                                            : 'bg-blue-100 text-blue-800'
+                                      }`}
+                                    >
+                                      {room.roomArea}
+                                    </span>
+                                  </div>
+                                  <span className={`text-sm shrink-0 ${isSelected ? 'text-gray-300' : 'text-gray-500'}`}>
+                                    Cap: {room.capacity}
+                                  </span>
+                                </div>
+
+                                {isBlocked && room.conflict && (
+                                  <p className="text-xs text-red-600 mt-1 ml-6">
+                                    {room.conflict.kind === 'booking'
+                                      ? `Taken by ${room.conflict.label}`
+                                      : `Blocked — ${room.conflict.label}`}
+                                  </p>
+                                )}
+
+                                {!isBlocked && !room.matchesServiceArea && !isSelected && (
+                                  <p className="text-xs text-amber-600 mt-1 ml-6">
+                                    Different area to this service
+                                  </p>
+                                )}
+                              </button>
+
+                              {isSelected && share && (
+                                <div className="flex items-center justify-between px-3 pb-2 ml-6">
+                                  <span className="text-xs text-gray-300">People in this room</span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      onClick={() => setRoomPeople(room.id, share.people - 1)}
+                                      disabled={updatingRoom}
+                                      aria-label={`One fewer person in ${room.roomName}`}
+                                      className="w-6 h-6 rounded bg-gray-700 text-white hover:bg-gray-600 disabled:opacity-50 leading-none"
+                                    >
+                                      –
+                                    </button>
+                                    <span className="text-sm font-medium w-5 text-center">{share.people}</span>
+                                    <button
+                                      onClick={() => setRoomPeople(room.id, share.people + 1)}
+                                      disabled={updatingRoom || share.people >= room.capacity}
+                                      aria-label={`One more person in ${room.roomName}`}
+                                      className="w-6 h-6 rounded bg-gray-700 text-white hover:bg-gray-600 disabled:opacity-30 leading-none"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+
+                    {splitState.message && !loadingRoomOptions && (
+                      <p className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                        {splitState.message}
+                      </p>
+                    )}
+
+                    {roomError && (
+                      <p className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                        {roomError}
+                      </p>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={handleSaveRooms}
+                        disabled={updatingRoom || loadingRoomOptions || !splitState.valid}
+                        className="flex-1 px-3 py-2 text-sm font-medium text-white bg-gray-900 rounded-lg hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {updatingRoom ? 'Saving…' : 'Save rooms'}
+                      </button>
+                      <button
+                        onClick={closeRoomPicker}
+                        disabled={updatingRoom}
+                        className="px-3 py-2 text-sm text-gray-600 hover:text-gray-900 disabled:opacity-50"
+                      >
+                        Cancel
                       </button>
                     </div>
+
                     <button
-                      onClick={() => setShowRoomSelect(false)}
-                      className="w-full px-3 py-2 text-sm text-gray-600 hover:text-gray-900"
+                      onClick={handleUnassignRooms}
+                      disabled={updatingRoom}
+                      className="w-full px-3 py-2 text-sm text-gray-500 hover:text-red-600 disabled:opacity-50"
                     >
-                      Cancel
+                      Unassign all rooms
                     </button>
                   </div>
                 )}
