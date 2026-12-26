@@ -1,6 +1,7 @@
 export const dynamic = 'force-dynamic'
 
 import { supabaseAdmin } from "@/lib/supabase/server"
+import { isRedemptionOnlySlug } from "@/lib/redemptionOnly"
 import { ServiceWithUpsells, ServicePricingOption } from "@/types/service"
 import { BusinessHoursData, ServiceTimeWindowData } from "@/types/booking"
 import { BookingPageClient } from "./BookingPageClient"
@@ -35,6 +36,43 @@ export default async function BookingPage({ params }: { params: Promise<{ slug: 
     .from("public_holidays")
     .select("date")
     .eq("active", true)
+
+  // Retired promotions (services.active = false) stay bookable for customers
+  // who hold a paid, unexpired gift voucher for them. The service is NOT added
+  // to any public list and cannot be bought as a voucher again — the booking
+  // itself requires a valid voucher code, enforced in /api/bookings/create.
+  // See lib/redemptionOnly.ts.
+  const redemptionOnly =
+    !(services || []).some((s) => s.slug === slug) && (await isRedemptionOnlySlug(slug))
+
+  if (redemptionOnly) {
+    const { data: redeemableService } = await supabaseAdmin
+      .from("services")
+      .select(`
+      id,
+      name,
+      slug,
+      description,
+      price_1_person,
+      price_2_people,
+      price_3_people,
+      price_4_people,
+      price_5_people,
+      price_6_people,
+      max_people,
+      duration_minutes,
+      allowed_upsells,
+      weekend_surcharge_pp
+    `)
+      .eq("slug", slug)
+      .maybeSingle()
+
+    // `services` is the array Supabase returned; pushing keeps the existing
+    // downstream code (upsell mapping, lookups) working unchanged.
+    if (redeemableService && services) {
+      services.push(redeemableService)
+    }
+  }
 
   const requestedService = (services || []).find(s => s.slug === slug)
 
@@ -116,6 +154,7 @@ export default async function BookingPage({ params }: { params: Promise<{ slug: 
         businessHours={businessHours}
         serviceTimeWindows={timeWindowsMap}
         publicHolidayDates={holidayDates}
+        redemptionOnly={redemptionOnly}
       />
     )
   }

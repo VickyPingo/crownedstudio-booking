@@ -22,6 +22,8 @@ interface Service {
   allowed_upsells: string | null
   after_hours_surcharge_pp: number
   weekend_surcharge_pp: number
+  /** false = retired promotion, selectable here only for voucher redemptions. */
+  active?: boolean
 }
 
 interface Upsell {
@@ -178,8 +180,28 @@ export function ManualBookingModal({
   useEffect(() => {
     const fetchInitialData = async () => {
       setLoading(true)
+      // Retired promotions with paid, unexpired vouchers must stay bookable so
+      // the office can take a redemption over the phone. See lib/redemptionOnly.ts.
+      let redemptionSlugs: string[] = []
+      try {
+        const res = await fetch('/api/services/redemption-only')
+        const json = await res.json()
+        redemptionSlugs = (json?.slugs || []).filter((s: string) => /^[a-z0-9-]+$/.test(s))
+      } catch {
+        redemptionSlugs = []
+      }
+
+      const servicesQuery =
+        redemptionSlugs.length > 0
+          ? supabase
+              .from('services')
+              .select('*')
+              .or(`active.eq.true,slug.in.(${redemptionSlugs.join(',')})`)
+              .order('name')
+          : supabase.from('services').select('*').eq('active', true).order('name')
+
       const [servicesRes, upsellsRes, customersRes, hoursRes, roomsRes] = await Promise.all([
-        supabase.from('services').select('*').eq('active', true).order('name'),
+        servicesQuery,
         supabase.from('upsells').select('*').eq('active', true).order('name'),
         supabase.from('customers').select('*').order('full_name'),
         supabase.from('business_hours').select('*'),
@@ -991,7 +1013,14 @@ export function ManualBookingModal({
                       >
                         <div className="flex justify-between items-start gap-4">
                           <div>
-                            <p className="font-semibold text-gray-900">{service.name}</p>
+                            <p className="font-semibold text-gray-900">
+                              {service.name}
+                              {service.active === false && (
+                                <span className="ml-2 align-middle text-[11px] font-medium uppercase tracking-wide text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                                  Voucher redemption only
+                                </span>
+                              )}
+                            </p>
                             <p className="text-sm text-gray-500 mt-0.5">
                               {service.duration_minutes} min · Up to {service.max_people} people
                             </p>
