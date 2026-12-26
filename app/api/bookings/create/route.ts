@@ -203,7 +203,7 @@ export async function POST(request: NextRequest) {
 
     const { data: service } = await supabase
       .from('services')
-      .select('service_area, weekend_surcharge_pp')
+      .select('service_area, weekend_surcharge_pp, active')
       .eq('slug', payload.serviceSlug)
       .maybeSingle()
 
@@ -299,6 +299,25 @@ export async function POST(request: NextRequest) {
 
         console.log(`[BookingCreate] Gift voucher ${payload.voucherCode} applied — full discount R${subtotal}`)
       }
+    }
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // ── RETIRED SERVICE GATE ──────────────────────────────────────────────────
+    // A service switched off in the `services` table is off sale. It stays
+    // bookable only so customers holding a paid gift voucher can redeem it, so
+    // a booking without a valid gift voucher must be rejected here — the
+    // booking page is reachable by direct link. See lib/redemptionOnly.ts.
+    if (service && service.active === false && !giftVoucherId) {
+      console.warn(
+        `[BookingCreate] Rejected booking for inactive service "${payload.serviceSlug}" — no valid gift voucher`
+      )
+      return NextResponse.json(
+        {
+          error:
+            'This special has ended and is no longer available to book. If you hold a gift voucher for it, please enter your voucher code to continue.',
+        },
+        { status: 400 }
+      )
     }
     // ─────────────────────────────────────────────────────────────────────────
 

@@ -14,6 +14,8 @@ interface BookingPageClientProps {
   businessHours: BusinessHoursData
   serviceTimeWindows: Record<string, ServiceTimeWindowData>
   publicHolidayDates: string[]
+  /** Retired promotion, bookable only by customers holding a paid voucher. */
+  redemptionOnly?: boolean
 }
 
 export function BookingPageClient({
@@ -23,6 +25,7 @@ export function BookingPageClient({
   businessHours,
   serviceTimeWindows,
   publicHolidayDates,
+  redemptionOnly = false,
 }: BookingPageClientProps) {
   const { openModalBySlug } = useBookingModal()
 
@@ -40,8 +43,26 @@ export function BookingPageClient({
         Complete your booking details below.
       </p>
 
-      {/* Gift voucher CTA — hidden for booking-only services (see lib/promoRules.ts) */}
-      {!isVoucherDisabled(serviceSlug) && (
+      {/* Retired promotion: only voucher holders may book it (see lib/redemptionOnly.ts) */}
+      {redemptionOnly && (
+        <div style={{
+          marginBottom: "24px",
+          padding: "14px 16px",
+          background: "#fff8e6",
+          border: "1px solid #f0d89a",
+          borderRadius: "8px",
+          fontSize: "14px",
+          color: "#5c4813",
+          maxWidth: "640px",
+        }}>
+          <strong>This special has ended.</strong> It is no longer on sale, but if
+          you already bought a gift voucher for it you can still book. Enter your
+          voucher code at the payment step to complete your booking.
+        </div>
+      )}
+
+      {/* Gift voucher CTA — hidden for booking-only and retired services */}
+      {!isVoucherDisabled(serviceSlug) && !redemptionOnly && (
         <div style={{
           display: "inline-flex",
           alignItems: "center",
