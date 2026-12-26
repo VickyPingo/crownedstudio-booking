@@ -29,6 +29,9 @@ export interface RoomAllocationResult {
 export interface MultiRoomAllocationResult {
   room_ids: string[]
   room_names: string[]
+  /** Per-room people split. Always populated on success so callers can persist
+   *  a real booking_rooms.capacity_used instead of letting it default to 1. */
+  assignments: RoomAssignmentInput[]
   error?: string
 }
 
@@ -190,22 +193,67 @@ export async function getBlockingTimeBlock(
   return null
 }
 
+export type RoomUnavailableReason =
+  | {
+      kind: 'booking'
+      label: string
+      bookingId: string
+      startTime: string
+      endTime: string
+    }
+  | { kind: 'time_block'; label: string; scope: 'global' | 'room' }
+
+interface JoinedBookingRow {
+  id: string
+  start_time: string
+  end_time: string
+  status: string
+  payment_expires_at: string | null
+  is_custom_booking?: boolean | null
+  custom_booking_name?: string | null
+  customers?: { full_name: string } | { full_name: string }[] | null
+}
+
+/** Supabase FK joins return either an object or a single-element array depending
+ *  on client version — normalise both shapes to a plain object (or null). */
+function firstRelated<T>(value: T | T[] | null | undefined): T | null {
+  if (!value) return null
+  return Array.isArray(value) ? value[0] ?? null : value
+}
+
+function describeBooking(booking: {
+  is_custom_booking?: boolean | null
+  custom_booking_name?: string | null
+  customers?: { full_name: string } | { full_name: string }[] | null
+}): string {
+  const customer = firstRelated(booking.customers)
+  if (customer?.full_name?.trim()) return customer.full_name.trim()
+  if (booking.is_custom_booking && booking.custom_booking_name?.trim()) {
+    return booking.custom_booking_name.trim()
+  }
+  return 'Another booking'
+}
+
 /**
- * Returns the set of room IDs that are occupied during the given time window.
+ * Returns a map of room ID → the reason that room is unavailable in the window.
  *
  * SOURCE OF TRUTH: booking_rooms is always the authoritative assignment.
  * bookings.room_id is the legacy column — it is only consulted when a booking
  * has NO booking_rooms entries at all (pre-migration legacy record).
  * This prevents ghost-blocking from stale room_id values.
  *
- * Also enforces time_blocks: rooms with an active time block are added to
- * the occupied set without any buffer.
+ * Also enforces time_blocks: rooms with an active time block are added to the
+ * map without any buffer.
+ *
+ * getOccupiedRoomIds() below is the Set-only view of this map. Derive, never
+ * duplicate — the admin room picker and the allocator must agree on what
+ * "free" means, or the picker will offer a room the API then rejects.
  */
-async function getOccupiedRoomIds(
+export async function getRoomUnavailabilityMap(
   startTime: Date,
   endTime: Date,
   excludeBookingId?: string
-): Promise<Set<string>> {
+): Promise<Map<string, RoomUnavailableReason>> {
   const supabase = supabaseAdmin
   const now = new Date().toISOString()
 
@@ -214,11 +262,13 @@ async function getOccupiedRoomIds(
   const dayEnd = new Date(startTime)
   dayEnd.setHours(23, 59, 59, 999)
 
-  const occupied = new Set<string>()
+  const reasons = new Map<string, RoomUnavailableReason>()
 
   const { data: bookingRooms } = await supabase
     .from('booking_rooms')
-    .select('booking_id, room_id, bookings!inner(id, start_time, end_time, status, payment_expires_at)')
+    .select(
+      'booking_id, room_id, bookings!inner(id, start_time, end_time, status, payment_expires_at, is_custom_booking, custom_booking_name, customers(full_name))'
+    )
     .gte('bookings.start_time', dayStart.toISOString())
     .lte('bookings.start_time', dayEnd.toISOString())
     .in('bookings.status', ['confirmed', 'pending_payment'])
@@ -229,7 +279,11 @@ async function getOccupiedRoomIds(
     for (const br of bookingRooms) {
       if (excludeBookingId && br.booking_id === excludeBookingId) continue
 
-      const booking = (br as any).bookings
+      const booking = firstRelated(
+        (br as unknown as { bookings?: JoinedBookingRow | JoinedBookingRow[] }).bookings
+      )
+      if (!booking) continue
+
       const isActive = isBlockingStatus(booking.status, booking.payment_expires_at, now)
 
       if (!isActive) {
@@ -240,7 +294,13 @@ async function getOccupiedRoomIds(
         const bookingStart = new Date(booking.start_time)
         const bookingEnd = new Date(booking.end_time)
         if (doTimesOverlapWithBuffer(startTime, endTime, bookingStart, bookingEnd)) {
-          occupied.add(br.room_id)
+          reasons.set(br.room_id, {
+            kind: 'booking',
+            label: describeBooking(booking),
+            bookingId: booking.id,
+            startTime: booking.start_time,
+            endTime: booking.end_time,
+          })
         }
         bookingIdsInBookingRooms.add(br.booking_id)
       }
@@ -250,7 +310,9 @@ async function getOccupiedRoomIds(
   // Fall back to bookings.room_id ONLY for legacy-only records with no booking_rooms entries
   const { data: legacyOnlyBookings } = await supabase
     .from('bookings')
-    .select('id, start_time, end_time, room_id, status, payment_expires_at')
+    .select(
+      'id, start_time, end_time, room_id, status, payment_expires_at, is_custom_booking, custom_booking_name, customers(full_name)'
+    )
     .in('status', ['confirmed', 'pending_payment'])
     .gte('start_time', dayStart.toISOString())
     .lte('start_time', dayEnd.toISOString())
@@ -271,7 +333,13 @@ async function getOccupiedRoomIds(
         const bookingStart = new Date(booking.start_time)
         const bookingEnd = new Date(booking.end_time)
         if (doTimesOverlapWithBuffer(startTime, endTime, bookingStart, bookingEnd)) {
-          occupied.add(booking.room_id)
+          reasons.set(booking.room_id, {
+            kind: 'booking',
+            label: describeBooking(booking),
+            bookingId: booking.id,
+            startTime: booking.start_time,
+            endTime: booking.end_time,
+          })
         }
       }
     }
@@ -293,7 +361,11 @@ async function getOccupiedRoomIds(
           `[RoomAllocation][TimeBlock] Room ${room.id} marked occupied by GLOBAL block` +
           ` id=${globalBlocks[0].id} reason=${globalBlocks[0].reason || 'none'}`
         )
-        occupied.add(room.id)
+        reasons.set(room.id, {
+          kind: 'time_block',
+          label: globalBlocks[0].reason || 'Blocked',
+          scope: 'global',
+        })
       }
     }
   } else {
@@ -303,12 +375,25 @@ async function getOccupiedRoomIds(
           `[RoomAllocation][TimeBlock] Room ${roomId} marked occupied by ROOM-SPECIFIC block` +
           ` id=${blocks[0].id} reason=${blocks[0].reason || 'none'}`
         )
-        occupied.add(roomId)
+        reasons.set(roomId, {
+          kind: 'time_block',
+          label: blocks[0].reason || 'Blocked',
+          scope: 'room',
+        })
       }
     }
   }
 
-  return occupied
+  return reasons
+}
+
+async function getOccupiedRoomIds(
+  startTime: Date,
+  endTime: Date,
+  excludeBookingId?: string
+): Promise<Set<string>> {
+  const reasons = await getRoomUnavailabilityMap(startTime, endTime, excludeBookingId)
+  return new Set(reasons.keys())
 }
 
 /**
@@ -374,6 +459,43 @@ async function getAvailableRooms(
 }
 
 /**
+ * Splits a party across an ordered list of rooms, filling each room to capacity
+ * before moving to the next. Mirrors the client rule that rooms fill one at a
+ * time by party size, so the stored split matches what the allocator intended.
+ *
+ * Returns one entry per room that actually receives people — a room that ends
+ * up with nobody is dropped rather than stored with a zero.
+ */
+export function splitPeopleAcrossRooms(
+  rooms: { id: string; capacity: number }[],
+  peopleCount: number
+): RoomAssignmentInput[] {
+  const assignments: RoomAssignmentInput[] = []
+  let remaining = peopleCount
+
+  for (const room of rooms) {
+    if (remaining <= 0) break
+    const take = Math.min(room.capacity, remaining)
+    if (take > 0) {
+      assignments.push({ roomId: room.id, people: take })
+      remaining -= take
+    }
+  }
+
+  // Combined capacity was short — park the overflow in the last room rather
+  // than silently dropping people. Validation upstream should prevent this.
+  if (remaining > 0 && assignments.length > 0) {
+    console.error(
+      `[RoomAllocation] Split overflow: ${remaining} people could not be placed within capacity;` +
+      ` adding them to ${assignments[assignments.length - 1].roomId}`
+    )
+    assignments[assignments.length - 1].people += remaining
+  }
+
+  return assignments
+}
+
+/**
  * Validates a chosen combination and turns it into an allocation result.
  */
 function toAllocationResult(
@@ -387,6 +509,7 @@ function toAllocationResult(
     return {
       room_ids: [],
       room_names: [],
+      assignments: [],
       error: availableCount === 0
         ? `No rooms available for area "${serviceRoomArea}"`
         : `No available room combination can accommodate ${peopleCount} people`,
@@ -402,14 +525,19 @@ function toAllocationResult(
     return {
       room_ids: [],
       room_names: [],
+      assignments: [],
       error: `Room allocation produced rooms outside the allowed area "${serviceRoomArea}". Please try again.`,
     }
   }
 
   const room_ids = combination.map(r => r.id)
   const room_names = combination.map(r => r.room_name)
-  console.log(`[RoomAllocation] Allocated rooms: ${room_names.join(', ')} (${room_ids.length} rooms) area="${serviceRoomArea}"`)
-  return { room_ids, room_names }
+  const assignments = splitPeopleAcrossRooms(combination, peopleCount)
+  console.log(
+    `[RoomAllocation] Allocated rooms: ${room_names.join(', ')} (${room_ids.length} rooms) area="${serviceRoomArea}"` +
+    ` split=${assignments.map(a => a.people).join('/')}`
+  )
+  return { room_ids, room_names, assignments }
 }
 
 /**
